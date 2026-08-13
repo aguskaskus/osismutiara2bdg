@@ -1,0 +1,509 @@
+"use client";
+
+import { useMemo, useState } from "react";
+
+import AppIcon from "@/components/global/AppIcon";
+import { useDb } from "@/context/DbContext";
+import { useCollection } from "@/hooks/useCollection";
+import { useCurrentMember } from "@/components/anggota/_shared/useCurrentMember";
+import AksesOrganisasi, {
+  ATURAN_AKSES_ORGANISASI,
+  isBadanPengurusHarian,
+} from "@/components/anggota/_shared/AksesOrganisasi";
+import {
+  useAjukanRapatOverlay,
+} from "./sub-components/AjukanRapatOverlay";
+import {
+  useKegiatanDetailsOverlay,
+} from "./sub-components/KegiatanDetailsOverlay";
+import {
+  formatDateTime,
+  toDate,
+} from "@/components/anggota/_shared/formatters";
+import {
+  EmptyState,
+  PageError,
+  PageHeading,
+  PageLoading,
+  StatCard,
+} from "@/components/anggota/_shared/Ui";
+
+const STATUS_KEGIATAN = Object.freeze({
+  DRAF: "draf",
+  TERENCANA: "terencana",
+  AKAN_DATANG: "akan_datang",
+  BERLANGSUNG: "berlangsung",
+  SELESAI: "selesai",
+  DIBATALKAN: "dibatalkan",
+});
+
+function rowsOf(result) {
+  return Array.isArray(result?.rows) ? result.rows : [];
+}
+
+function sortKegiatanTerbaru(rows) {
+  return [...rows].sort((a, b) => {
+    const waktuA = toDate(a?.waktuMulai)?.getTime() || 0;
+    const waktuB = toDate(b?.waktuMulai)?.getTime() || 0;
+    return waktuB - waktuA;
+  });
+}
+
+function labelDivisi(divisi) {
+  return divisi?.namaSingkat || divisi?.nama || "Pengurus OSIS";
+}
+
+function labelJenisKegiatan(value) {
+  return (
+    {
+      program_kerja: "Program Kerja",
+      rapat: "Rapat",
+    }[value] ||
+    value ||
+    "-"
+  );
+}
+
+function labelStatusJadwal(status) {
+  return (
+    {
+      direncanakan: "Direncanakan",
+      difinalisasi: "Sudah Ditetapkan",
+    }[status] || "Belum ditetapkan"
+  );
+}
+
+function formatDuration(activity) {
+  const storedMinutes = Number(activity?.durasiMenit);
+  let minutes = Number.isFinite(storedMinutes) && storedMinutes > 0
+    ? storedMinutes
+    : 0;
+
+  if (!minutes) {
+    const start = toDate(activity?.waktuMulai);
+    const end = toDate(activity?.waktuSelesai);
+
+    if (start && end) {
+      const diff = Math.round((end.getTime() - start.getTime()) / 60000);
+      minutes = diff > 0 ? diff : 0;
+    }
+  }
+
+  if (!minutes) return "Belum tersedia";
+
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  const parts = [];
+
+  if (hours) parts.push(`${hours} jam`);
+  if (rest) parts.push(`${rest} menit`);
+
+  return parts.join(" ");
+}
+
+export default function KegiatanAnggota() {
+  const {
+    member,
+    memberId,
+    loading: memberLoading,
+    error: memberError,
+  } = useCurrentMember();
+  const { colRef } = useDb();
+  const { openAjukanRapat } = useAjukanRapatOverlay();
+  const { openKegiatanDetails } = useKegiatanDetailsOverlay();
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+
+  const activities = useCollection(() => colRef("Kegiatan"), [], {
+    enabled: true,
+  });
+
+  const divisions = useCollection(() => colRef("Divisi"), [], {
+    enabled: true,
+  });
+
+  const proposals = useCollection(() => colRef("Proposal"), [], {
+    enabled: true,
+  });
+
+  const loading =
+    memberLoading || activities.loading || divisions.loading || proposals.loading;
+
+  const error =
+    memberError || activities.error || divisions.error || proposals.error;
+
+  const data = useMemo(() => {
+    const divisionMap = new Map(
+      rowsOf(divisions).map((item) => [item.id, item])
+    );
+
+    const proposalRows = rowsOf(proposals);
+    const proposalMap = new Map(
+      proposalRows.map((item) => [item.id, item])
+    );
+    // Proposal yang sudah ditolak tidak lagi dianggap proposal aktif ketika
+    // relasinya sudah dilepas dari dokumen Kegiatan. Pilih versi terbaru yang
+    // masih relevan untuk kegiatan tersebut.
+    const proposalByKegiatanMap = new Map();
+    proposalRows
+      .filter((item) => item?.idKegiatan && item?.status !== "ditolak")
+      .forEach((item) => {
+        const current = proposalByKegiatanMap.get(item.idKegiatan);
+        if (!current || Number(item.versi || 0) >= Number(current.versi || 0)) {
+          proposalByKegiatanMap.set(item.idKegiatan, item);
+        }
+      });
+
+    // Draf tidak ditampilkan pada halaman Anggota.
+    // Pengajuan rapat/program kerja tetap tersimpan di collection Kegiatan,
+    // tetapi baru muncul di daftar ini setelah menjadi kegiatan resmi.
+    const all = sortKegiatanTerbaru(rowsOf(activities))
+      .filter((activity) => activity.status !== STATUS_KEGIATAN.DRAF)
+      .filter((activity) => {
+        if (!memberId) return false;
+
+        const pesertaFinal = Array.isArray(activity?.pesertaFinal?.idAnggota)
+          ? activity.pesertaFinal.idAnggota
+          : [];
+        const panitia = Array.isArray(activity?.idAnggotaPanitia)
+          ? activity.idAnggotaPanitia
+          : [];
+
+        const isResponsible = activity?.idPenanggungJawab === memberId;
+        const isCommittee = panitia.includes(memberId);
+        const isFinalParticipant = pesertaFinal.includes(memberId);
+
+        /**
+         * ================================================================
+         * AKSES PROGRAM KERJA YANG MASIH TERENCANA
+         * ================================================================
+         *
+         * Program Kerja yang masih Terencana dapat dilihat oleh:
+         * 1. seluruh anggota Sekbid penyelenggara, termasuk Ketua Sekbid;
+         * 2. seluruh anggota Badan Pengurus Harian (BPH).
+         *
+         * Hak untuk mengunggah Proposal tetap dibatasi di KegiatanDetailsOverlay
+         * hanya untuk Ketua Sekbid penyelenggara dan BPH.
+         */
+        if (activity.status === STATUS_KEGIATAN.TERENCANA) {
+          const memberDivisionId =
+            member?.idDivisi || member?.divisionId || null;
+          const activityDivisionId =
+            activity?.idDivisi || activity?.divisionId || null;
+          const memberDivision = memberDivisionId
+            ? divisionMap.get(memberDivisionId) || null
+            : null;
+
+          const isBph = isBadanPengurusHarian(memberDivision);
+          const isSameDivision =
+            Boolean(memberDivisionId) &&
+            Boolean(activityDivisionId) &&
+            memberDivisionId === activityDivisionId;
+
+          return isBph || isSameDivision;
+        }
+
+        /**
+         * Setelah kegiatan difinalisasi, visibility kembali mengikuti peserta
+         * yang benar-benar terlibat pada kegiatan.
+         */
+        return isResponsible || isCommittee || isFinalParticipant;
+      })
+      .map((activity) => ({
+      ...activity,
+      divisi: activity.idDivisi
+        ? divisionMap.get(activity.idDivisi) || null
+        : null,
+      proposal: activity.idProposal
+        ? proposalMap.get(activity.idProposal) ||
+          proposalByKegiatanMap.get(activity.id) ||
+          null
+        : proposalByKegiatanMap.get(activity.id) || null,
+    }));
+
+    const keyword = search.trim().toLowerCase();
+
+    const filtered = all.filter((activity) => {
+      const matchesSearch =
+        !keyword ||
+        String(activity.namaKegiatan || "").toLowerCase().includes(keyword) ||
+        String(activity.lokasi || "").toLowerCase().includes(keyword) ||
+        String(activity.deskripsi || "").toLowerCase().includes(keyword);
+
+      const matchesStatus =
+        statusFilter === "all" || activity.status === statusFilter;
+
+      return matchesSearch && matchesStatus;
+    });
+
+    return {
+      all,
+      filtered,
+      upcoming: all.filter(
+        (item) => item.status === STATUS_KEGIATAN.AKAN_DATANG
+      ).length,
+      ongoing: all.filter(
+        (item) => item.status === STATUS_KEGIATAN.BERLANGSUNG
+      ).length,
+      completed: all.filter(
+        (item) => item.status === STATUS_KEGIATAN.SELESAI
+      ).length,
+    };
+  }, [
+    activities,
+    divisions,
+    proposals,
+    memberId,
+    member?.idDivisi,
+    member?.divisionId,
+    member?.jabatanOrganisasi,
+    member?.organisationPosition,
+    member?.jabatan,
+    search,
+    statusFilter,
+  ]);
+
+  if (loading) {
+    return <PageLoading message="Memuat kegiatan OSIS..." />;
+  }
+
+  if (error) {
+    return <PageError message={error.message} />;
+  }
+
+  return (
+    <div>
+      <PageHeading
+        eyebrow="Agenda Organisasi"
+        title="Kegiatan OSIS"
+        description="Daftar program kerja dan rapat OSIS berdasarkan jadwal yang tersimpan."
+        action={
+          <AksesOrganisasi
+            aturan={ATURAN_AKSES_ORGANISASI.PIMPINAN_ORGANISASI}
+          >
+            {(akses) => (
+              <button
+                type="button"
+                onClick={() =>
+                  openAjukanRapat({
+                    member: akses.member,
+                    divisi: akses.divisi,
+                  })
+                }
+                className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-bold text-white transition hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+              >
+                <AppIcon name="add" size={19} />
+                Ajukan Rapat
+              </button>
+            )}
+          </AksesOrganisasi>
+        }
+      />
+
+      <section className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          icon="calendar_month"
+          label="Total Kegiatan"
+          value={data.all.length}
+          helper="Seluruh agenda OSIS yang tercatat."
+        />
+        <StatCard
+          icon="event_available"
+          label="Akan Datang"
+          value={data.upcoming}
+          helper="Kegiatan yang belum dimulai."
+          accent="blue"
+        />
+        <StatCard
+          icon="calendar_month"
+          label="Berlangsung"
+          value={data.ongoing}
+          helper="Kegiatan yang sedang berjalan."
+          accent="amber"
+        />
+        <StatCard
+          icon="check"
+          label="Selesai"
+          value={data.completed}
+          helper="Kegiatan yang telah selesai."
+          accent="green"
+        />
+      </section>
+
+      <section className="mt-7">
+        <div className="mb-5 flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-sm md:flex-row md:items-center md:justify-between">
+          <div>
+            <h2 className="font-bold text-text">Daftar Kegiatan</h2>
+            <p className="mt-1 text-xs text-text-muted">
+              {data.filtered.length} kegiatan ditampilkan.
+            </p>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <div className="relative">
+              <AppIcon
+                name="search"
+                size={18}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted"
+              />
+              <input
+                type="search"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Cari kegiatan atau lokasi"
+                className="min-h-11 w-full rounded-xl border border-border bg-input pl-10 pr-4 text-sm text-text outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 sm:w-72"
+              />
+            </div>
+
+            <select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value)}
+              className="min-h-11 rounded-xl border border-border bg-input px-4 text-sm text-text outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+            >
+              <option value="all">Semua Status</option>
+              <option value={STATUS_KEGIATAN.TERENCANA}>Terencana</option>
+              <option value={STATUS_KEGIATAN.AKAN_DATANG}>Akan Datang</option>
+              <option value={STATUS_KEGIATAN.BERLANGSUNG}>Berlangsung</option>
+              <option value={STATUS_KEGIATAN.SELESAI}>Selesai</option>
+              <option value={STATUS_KEGIATAN.DIBATALKAN}>Dibatalkan</option>
+            </select>
+          </div>
+        </div>
+
+        {data.filtered.length === 0 ? (
+          <EmptyState
+            icon="event_available"
+            title="Kegiatan tidak ditemukan"
+            description="Coba ubah kata pencarian atau filter status."
+          />
+        ) : (
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {data.filtered.map((activity) => (
+              <ActivityCard
+                key={activity.id}
+                activity={activity}
+                onDetail={() => openKegiatanDetails(activity)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function ActivityCard({ activity, onDetail }) {
+  const startDate = toDate(activity.waktuMulai);
+  const isMeeting = activity.jenisKegiatan === "rapat";
+  const proposal = activity.proposal || null;
+
+  return (
+    <button
+      type="button"
+      onClick={onDetail}
+      className="w-full overflow-hidden rounded-2xl border border-border bg-card text-left shadow-sm transition duration-300 hover:-translate-y-0.5 hover:border-primary/30 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+      aria-label={`Buka detail ${activity.namaKegiatan || "kegiatan"}`}
+    >
+      <div className="border-b border-border p-5">
+        <div className="flex min-w-0 items-start gap-4">
+          <div className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-2xl bg-primary text-white">
+            <span className="text-[10px] font-semibold uppercase">
+              {startDate
+                ? new Intl.DateTimeFormat("id-ID", { month: "short" }).format(
+                    startDate
+                  )
+                : "-"}
+            </span>
+            <span className="text-xl font-bold leading-none">
+              {startDate
+                ? new Intl.DateTimeFormat("id-ID", { day: "2-digit" }).format(
+                    startDate
+                  )
+                : "-"}
+            </span>
+          </div>
+
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-bold text-text">
+                {activity.namaKegiatan || "Kegiatan tanpa nama"}
+              </h2>
+              <KegiatanStatusBadge status={activity.status} />
+            </div>
+
+            <div className="mt-2 flex flex-wrap gap-2 text-[10px] font-bold uppercase tracking-wider text-text-muted">
+              <span>{labelJenisKegiatan(activity.jenisKegiatan)}</span>
+            </div>
+
+            <p className="mt-2 line-clamp-2 text-sm leading-6 text-text-muted">
+              {activity.deskripsi || "Tidak ada deskripsi."}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
+        <MetaItem
+          label={isMeeting ? "Waktu Rapat" : "Waktu Pelaksanaan"}
+          value={formatDateTime(activity.waktuMulai)}
+        />
+        <MetaItem label="Lokasi" value={activity.lokasi || "-"} />
+        <MetaItem label="Penyelenggara" value={labelDivisi(activity.divisi)} />
+        {isMeeting ? (
+          <MetaItem label="Durasi" value={formatDuration(activity)} />
+        ) : (
+          <MetaItem label="Jadwal" value={labelStatusJadwal(activity.statusJadwal)} />
+        )}
+      </div>
+
+      {!isMeeting && (
+        <div className="border-t border-border bg-surface px-5 py-4">
+          <p className="min-w-0 text-xs text-text-muted">
+            Proposal:{" "}
+            {proposal ? (
+              <span
+                className="inline-block max-w-[260px] truncate align-bottom font-semibold text-text"
+                title={proposal.namaFile || "File proposal"}
+              >
+                {proposal.namaFile || "File proposal"}
+              </span>
+            ) : (
+              <span className="font-bold text-red-600">Belum ada Proposal</span>
+            )}
+          </p>
+        </div>
+      )}
+    </button>
+  );
+}
+
+function KegiatanStatusBadge({ status }) {
+  const config = {
+    draf: ["Draf", "bg-slate-100 text-slate-700"],
+    terencana: ["Terencana", "bg-blue-50 text-blue-700"],
+    akan_datang: ["Akan Datang", "bg-sky-50 text-sky-700"],
+    berlangsung: ["Berlangsung", "bg-amber-50 text-amber-700"],
+    selesai: ["Selesai", "bg-emerald-50 text-emerald-700"],
+    dibatalkan: ["Dibatalkan", "bg-red-50 text-red-700"],
+  }[status] || [status || "-", "bg-slate-100 text-slate-700"];
+
+  return (
+    <span className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${config[1]}`}>
+      {config[0]}
+    </span>
+  );
+}
+
+function MetaItem({ label, value }) {
+  return (
+    <div className="rounded-xl bg-surface p-4">
+      <p className="text-[11px] font-bold uppercase tracking-wider text-text-muted">
+        {label}
+      </p>
+      <p className="mt-1 text-sm font-semibold leading-6 text-text">
+        {value || "-"}
+      </p>
+    </div>
+  );
+}
